@@ -1,0 +1,830 @@
+import asyncio
+import torch
+import cv2
+import numpy as np
+from transformers import (
+    AutoProcessor, 
+    AutoModel,
+    CLIPProcessor,
+    CLIPModel,
+    BlipProcessor,
+    BlipForConditionalGeneration
+)
+import easyocr
+from PIL import Image, ImageDraw, ImageFont
+from playwright.async_api import async_playwright
+import speech_recognition as sr
+import pyttsx3
+import re
+import json
+import base64
+from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
+import logging
+from typing import List, Dict, Tuple, Optional, Any
+import time
+from dataclasses import dataclass
+import requests
+import io
+
+# Setup logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+@dataclass
+class DetectedElement:
+    """Represents a detected UI element"""
+    id: str
+    element_type: str
+    bbox: Tuple[int, int, int, int]  # (x, y, width, height)
+    center: Tuple[int, int]
+    text: str = ""
+    confidence: float = 0.0
+    visual_embedding: Optional[np.ndarray] = None
+    text_embedding: Optional[np.ndarray] = None
+    combined_embedding: Optional[np.ndarray] = None
+
+@dataclass
+class ActionPlan:
+    """Represents an action plan"""
+    action_type: str  # click, type, scroll, navigate
+    target_element: Optional[DetectedElement]
+    input_text: str = ""
+    confidence: float = 0.0
+    coordinates: Optional[Tuple[int, int]] = None
+
+class VisionLanguagePerceptionModule:
+    """Step 2: Advanced Vision-Language UI Detection using CLIP and BLIP"""
+    
+    def __init__(self):
+        logger.info("🔄 Loading Vision-Language models...")
+        
+        # CLIP for multimodal understanding
+        self.clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
+        self.clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
+        
+        # BLIP for visual question answering
+        try:
+            self.blip_processor = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+            self.blip_model = BlipForConditionalGeneration.from_pretrained("Salesforce/blip-image-captioning-base")
+        except:
+            logger.warning("BLIP model not available, using CLIP only")
+            self.blip_processor = None
+            self.blip_model = None
+        
+        # UI element categories for detection
+        self.ui_categories = [
+            "login button", "signup button", "submit button", "cancel button",
+            "email input field", "password input field", "text input field",
+            "username field", "name field", "search box",
+            "dropdown menu", "checkbox", "radio button", "link",
+            "navigation menu", "form", "dialog box", "modal window"
+        ]
+        
+        logger.info("✅ Vision-Language models loaded successfully")
+    
+    def detect_ui_elements(self, image: Image.Image) -> List[DetectedElement]:
+        """
+        Step 2: Detect UI elements using vision-language models
+        Simple: Find buttons, input fields, and clickable areas in the image
+        Exact: Use CLIP to classify image regions and BLIP for detailed analysis
+        """
+        try:
+            elements = []
+            
+            # Step 2a: Generate potential UI regions using computer vision
+            cv_regions = self._detect_rectangular_regions(image)
+            
+            # Step 2b: Classify each region using CLIP
+            for i, region in enumerate(cv_regions):
+                x, y, w, h = region
+                if w < 10 or h < 10:  # Skip tiny regions
+                    continue
+                
+                # Extract region
+                roi = image.crop((x, y, x+w, y+h))
+                
+                # Classify using CLIP
+                element_type, confidence = self._classify_region_with_clip(roi)
+                
+                if confidence > 0.3:  # Confidence threshold
+                    # Generate visual embedding
+                    visual_embedding = self._get_visual_embedding(roi)
+                    
+                    element = DetectedElement(
+                        id=f"element_{i}",
+                        element_type=element_type,
+                        bbox=(x, y, w, h),
+                        center=(x + w//2, y + h//2),
+                        confidence=confidence,
+                        visual_embedding=visual_embedding
+                    )
+                    elements.append(element)
+            
+            # Sort by confidence
+            elements.sort(key=lambda x: x.confidence, reverse=True)
+            return elements[:15]  # Return top 15 elements
+            
+        except Exception as e:
+            logger.error(f"❌ UI detection failed: {e}")
+            return []
+    
+    def _detect_rectangular_regions(self, image: Image.Image) -> List[Tuple[int, int, int, int]]:
+        """Detect rectangular regions that might contain UI elements"""
+        cv_image = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+        gray = cv2.cvtColor(cv_image, cv2.COLOR_BGR2GRAY)
+        
+        # Multiple edge detection strategies
+        edges1 = cv2.Canny(gray, 50, 150)
+        edges2 = cv2.Canny(gray, 30, 100)
+        edges = cv2.bitwise_or(edges1, edges2)
+        
+        # Morphological operations
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
+        
+        # Find contours
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        
+        regions = []
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if 200 < area < image.width * image.height * 0.3:
+                x, y, w, h = cv2.boundingRect(contour)
+                aspect_ratio = w / h if h > 0 else 0
+                
+                # Filter based on reasonable UI element dimensions
+                if 0.2 < aspect_ratio < 10 and w > 20 and h > 15:
+                    regions.append((x, y, w, h))
+        
+        return regions
+    
+    def _classify_region_with_clip(self, roi: Image.Image) -> Tuple[str, float]:
+        """Classify a region using CLIP"""
+        try:
+            inputs = self.clip_processor(
+                text=self.ui_categories,
+                images=roi,
+                return_tensors="pt",
+                padding=True
+            )
+            
+            outputs = self.clip_model(**inputs)
+            logits_per_image = outputs.logits_per_image
+            probs = logits_per_image.softmax(dim=1)
+            
+            best_idx = probs.argmax().item()
+            best_confidence = probs.max().item()
+            
+            return self.ui_categories[best_idx], float(best_confidence)
+            
+        except Exception as e:
+            logger.warning(f"CLIP classification failed: {e}")
+            return "unknown", 0.0
+    
+    def _get_visual_embedding(self, roi: Image.Image) -> np.ndarray:
+        """Get visual embedding for an image region"""
+        try:
+            inputs = self.clip_processor(images=roi, return_tensors="pt")
+            with torch.no_grad():
+                image_features = self.clip_model.get_image_features(**inputs)
+            return image_features.numpy().flatten()
+        except:
+            return np.zeros(512)  # Default embedding size
+
+class AdvancedOCRModule:
+    """Step 3: Multi-modal OCR for text extraction"""
+    
+    def __init__(self):
+        logger.info("🔄 Loading OCR models...")
+        self.easyocr_reader = easyocr.Reader(['en'], gpu=torch.cuda.is_available())
+        logger.info("✅ OCR models loaded")
+    
+    def extract_text_from_elements(self, image: Image.Image, elements: List[DetectedElement]) -> List[DetectedElement]:
+        """
+        Step 3: Extract text from detected elements
+        Simple: Read any text visible in or near the UI elements
+        Exact: Use OCR to get text content and attach it to each element
+        """
+        try:
+            # Extract text from full image
+            cv_image = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+            ocr_results = self.easyocr_reader.readtext(cv_image)
+            
+            # Match OCR results to elements
+            for element in elements:
+                element.text = self._find_text_for_element(element, ocr_results)
+            
+            return elements
+            
+        except Exception as e:
+            logger.error(f"❌ OCR failed: {e}")
+            return elements
+    
+    def _find_text_for_element(self, element: DetectedElement, ocr_results: List) -> str:
+        """Find text that belongs to a specific element"""
+        ex, ey, ew, eh = element.bbox
+        element_center = element.center
+        
+        best_text = ""
+        min_distance = float('inf')
+        
+        for (bbox, text, confidence) in ocr_results:
+            if confidence < 0.5:
+                continue
+            
+            # Calculate text center
+            x_coords = [point[0] for point in bbox]
+            y_coords = [point[1] for point in bbox]
+            text_center = (
+                (min(x_coords) + max(x_coords)) // 2,
+                (min(y_coords) + max(y_coords)) // 2
+            )
+            
+            # Check if text is inside or very close to element
+            distance = np.sqrt((text_center[0] - element_center[0])**2 + 
+                             (text_center[1] - element_center[1])**2)
+            
+            # Also check if text bbox overlaps with element bbox
+            text_x1, text_y1 = min(x_coords), min(y_coords)
+            text_x2, text_y2 = max(x_coords), max(y_coords)
+            
+            overlap = self._calculate_bbox_overlap(
+                (ex, ey, ex+ew, ey+eh),
+                (text_x1, text_y1, text_x2, text_y2)
+            )
+            
+            # Prefer text that overlaps or is very close
+            if overlap > 0.3 or distance < min(ew, eh):
+                if distance < min_distance:
+                    min_distance = distance
+                    best_text = text.strip()
+        
+        return best_text
+    
+    def _calculate_bbox_overlap(self, bbox1: Tuple, bbox2: Tuple) -> float:
+        """Calculate overlap ratio between two bounding boxes"""
+        x1_min, y1_min, x1_max, y1_max = bbox1
+        x2_min, y2_min, x2_max, y2_max = bbox2
+        
+        # Calculate intersection
+        x_left = max(x1_min, x2_min)
+        y_top = max(y1_min, y2_min)
+        x_right = min(x1_max, x2_max)
+        y_bottom = min(y1_max, y2_max)
+        
+        if x_left < x_right and y_top < y_bottom:
+            intersection = (x_right - x_left) * (y_bottom - y_top)
+            area1 = (x1_max - x1_min) * (y1_max - y1_min)
+            area2 = (x2_max - x2_min) * (y2_max - y2_min)
+            union = area1 + area2 - intersection
+            return intersection / union if union > 0 else 0
+        
+        return 0
+
+class ElementEmbeddingModule:
+    """Step 4: Build unified element representations"""
+    
+    def __init__(self):
+        logger.info("Loading embedding models...")
+        self.sentence_model = SentenceTransformer('all-MiniLM-L6-v2')
+        self.clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
+        self.clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
+        logger.info("Embedding models loaded")
+    
+    def create_element_embeddings(self, image: Image.Image, elements: List[DetectedElement]) -> List[DetectedElement]:
+        """
+        Step 4: Create unified embeddings for each element
+        Simple: Combine what each element looks like, what it says, and where it is
+        Exact: Concatenate visual, text, and positional embeddings into one vector
+        """
+        img_width, img_height = image.size
+        
+        for element in elements:
+            try:
+                # Visual embedding (already computed)
+                visual_emb = element.visual_embedding
+                
+                # Text embedding
+                text_emb = self._get_text_embedding(element.text) if element.text else np.zeros(384)
+                
+                # Positional embedding
+                pos_emb = self._get_positional_embedding(element.bbox, img_width, img_height)
+                
+                # Element type embedding
+                type_emb = self._get_text_embedding(element.element_type)
+                
+                # Combine all embeddings
+                element.text_embedding = text_emb
+                element.combined_embedding = np.concatenate([
+                    visual_emb[:256],  # Truncate visual embedding
+                    text_emb[:128],    # Truncate text embedding
+                    type_emb[:64],     # Truncate type embedding
+                    pos_emb            # Full positional embedding
+                ])
+                
+            except Exception as e:
+                logger.warning(f"Failed to create embedding for element {element.id}: {e}")
+                element.combined_embedding = np.zeros(452)  # Default embedding
+        
+        return elements
+    
+    def _get_text_embedding(self, text: str) -> np.ndarray:
+        """Get text embedding using sentence transformer"""
+        if not text.strip():
+            return np.zeros(384)
+        return self.sentence_model.encode([text])[0]
+    
+    def _get_positional_embedding(self, bbox: Tuple[int, int, int, int], 
+                                 img_width: int, img_height: int) -> np.ndarray:
+        """Create positional embedding"""
+        x, y, w, h = bbox
+        
+        # Normalize coordinates
+        x_norm = x / img_width
+        y_norm = y / img_height
+        w_norm = w / img_width
+        h_norm = h / img_height
+        
+        # Create positional features
+        pos_features = np.array([
+            x_norm, y_norm, w_norm, h_norm,  # Basic position and size
+            x_norm + w_norm/2, y_norm + h_norm/2,  # Center coordinates
+            w_norm * h_norm,  # Area
+            w_norm / h_norm if h_norm > 0 else 1,  # Aspect ratio
+        ])
+        
+        return pos_features
+
+class InstructionEncoder:
+    """Step 5: Encode user instructions"""
+    
+    def __init__(self):
+        self.sentence_model = SentenceTransformer('all-MiniLM-L6-v2')
+        self.clip_processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
+        self.clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
+    
+    def encode_instruction(self, instruction: str) -> np.ndarray:
+        """
+        Step 5: Convert instruction to embedding
+        Simple: Turn the user's words into a numerical fingerprint
+        Exact: Use sentence transformer to create dense vector representation
+        """
+        try:
+            return self.sentence_model.encode([instruction])[0]
+        except Exception as e:
+            logger.error(f"Instruction encoding failed: {e}")
+            return np.zeros(384)
+
+class SemanticMatcher:
+    """Step 6: Match instructions to elements"""
+    
+    def __init__(self):
+        self.action_keywords = {
+            'click': ['click', 'press', 'tap', 'select', 'choose', 'hit', 'push'],
+            'type': ['type', 'enter', 'fill', 'write', 'input', 'put', 'insert'],
+            'scroll': ['scroll', 'swipe', 'move up', 'move down'],
+            'navigate': ['go to', 'visit', 'open', 'navigate to']
+        }
+    
+    def match_instruction_to_element(self, instruction: str, instruction_embedding: np.ndarray, 
+                                   elements: List[DetectedElement]) -> ActionPlan:
+        """
+        Step 6: Find the best matching element
+        Simple: Compare the instruction to every element and pick the best match
+        Exact: Use cosine similarity between instruction and element embeddings
+        """
+        if not elements:
+            return ActionPlan("click", None, "", 0.0)
+        
+        # Extract action type
+        action_type = self._extract_action_type(instruction)
+        
+        # Extract input text for type actions
+        input_text = self._extract_input_text(instruction, action_type)
+        
+        # Calculate similarities
+        best_element = None
+        best_similarity = 0.0
+        
+        for element in elements:
+            if element.combined_embedding is None:
+                continue
+            
+            # Calculate similarity between instruction and element
+            similarity = self._calculate_similarity(
+                instruction, instruction_embedding, element
+            )
+            
+            # Apply action-type specific bonuses
+            similarity = self._apply_action_bonuses(
+                similarity, action_type, element
+            )
+            
+            if similarity > best_similarity:
+                best_similarity = similarity
+                best_element = element
+        
+        return ActionPlan(
+            action_type=action_type,
+            target_element=best_element,
+            input_text=input_text,
+            confidence=best_similarity,
+            coordinates=best_element.center if best_element else None
+        )
+    
+    def _extract_action_type(self, instruction: str) -> str:
+        """Extract action type from instruction"""
+        instruction_lower = instruction.lower()
+        
+        for action, keywords in self.action_keywords.items():
+            if any(keyword in instruction_lower for keyword in keywords):
+                return action
+        
+        # Default heuristics
+        if any(word in instruction_lower for word in ['button', 'link', 'menu', 'tab']):
+            return 'click'
+        elif any(word in instruction_lower for word in ['field', 'box', 'input']):
+            return 'type'
+        
+        return 'click'  # Default action
+    
+    def _extract_input_text(self, instruction: str, action_type: str) -> str:
+        """Extract text to input for type actions"""
+        if action_type != 'type':
+            return ""
+        
+        # Patterns to extract text to type
+        patterns = [
+            r'"([^"]+)"',  # Text in quotes
+            r"'([^']+)'",  # Text in single quotes
+            r'type\s+(.+?)(?:\s+(?:in|into|on)|$)',
+            r'enter\s+(.+?)(?:\s+(?:in|into|on)|$)',
+            r'fill.*?with\s+(.+?)(?:\s+(?:in|into|on)|$)',
+            r'input\s+(.+?)(?:\s+(?:in|into|on)|$)'
+        ]
+        
+        for pattern in patterns:
+            match = re.search(pattern, instruction, re.IGNORECASE)
+            if match:
+                return match.group(1).strip()
+        
+        return ""
+    
+    def _calculate_similarity(self, instruction: str, instruction_embedding: np.ndarray, 
+                            element: DetectedElement) -> float:
+        """Calculate comprehensive similarity between instruction and element"""
+        similarities = []
+        
+        # Embedding similarity
+        if element.combined_embedding is not None:
+            # Truncate to match instruction embedding size
+            element_emb = element.combined_embedding[:len(instruction_embedding)]
+            if len(element_emb) < len(instruction_embedding):
+                element_emb = np.pad(element_emb, (0, len(instruction_embedding) - len(element_emb)))
+            
+            emb_sim = cosine_similarity([instruction_embedding], [element_emb])[0][0]
+            similarities.append(emb_sim * 0.4)  # 40% weight
+        
+        # Text similarity
+        if element.text:
+            text_sim = self._calculate_text_similarity(instruction.lower(), element.text.lower())
+            similarities.append(text_sim * 0.3)  # 30% weight
+        
+        # Element type similarity
+        type_sim = self._calculate_text_similarity(instruction.lower(), element.element_type.lower())
+        similarities.append(type_sim * 0.2)  # 20% weight
+        
+        # Keyword matching
+        keyword_sim = self._calculate_keyword_similarity(instruction.lower(), element)
+        similarities.append(keyword_sim * 0.1)  # 10% weight
+        
+        return sum(similarities)
+    
+    def _calculate_text_similarity(self, text1: str, text2: str) -> float:
+        """Calculate similarity between two text strings"""
+        if not text1 or not text2:
+            return 0.0
+        
+        # Simple word overlap
+        words1 = set(text1.split())
+        words2 = set(text2.split())
+        
+        if not words1 or not words2:
+            return 0.0
+        
+        intersection = len(words1.intersection(words2))
+        union = len(words1.union(words2))
+        
+        return intersection / union if union > 0 else 0.0
+    
+    def _calculate_keyword_similarity(self, instruction: str, element: DetectedElement) -> float:
+        """Calculate keyword-based similarity"""
+        score = 0.0
+        
+        # Check for element type keywords in instruction
+        if element.element_type.replace('_', ' ') in instruction:
+            score += 0.5
+        
+        # Check for common UI keywords
+        ui_keywords = {
+            'button': ['button', 'btn', 'click'],
+            'input': ['input', 'field', 'box', 'type'],
+            'link': ['link', 'url', 'href'],
+            'checkbox': ['check', 'box', 'tick'],
+            'dropdown': ['dropdown', 'select', 'menu']
+        }
+        
+        for ui_type, keywords in ui_keywords.items():
+            if ui_type in element.element_type:
+                if any(keyword in instruction for keyword in keywords):
+                    score += 0.3
+        
+        return min(score, 1.0)
+    
+    def _apply_action_bonuses(self, similarity: float, action_type: str, 
+                            element: DetectedElement) -> float:
+        """Apply bonuses based on action-element compatibility"""
+        bonus = 0.0
+        
+        # Action-element compatibility bonuses
+        if action_type == 'click':
+            if 'button' in element.element_type:
+                bonus += 0.2
+            elif 'link' in element.element_type:
+                bonus += 0.15
+        elif action_type == 'type':
+            if 'input' in element.element_type:
+                bonus += 0.2
+            elif 'field' in element.element_type:
+                bonus += 0.15
+        
+        return min(similarity + bonus, 1.0)
+
+class ActionExecutor:
+    """Step 8: Execute actions on the web page"""
+    
+    def __init__(self, page):
+        self.page = page
+    
+    async def execute_action(self, action_plan: ActionPlan) -> bool:
+        """
+        Step 8: Execute the planned action
+        Simple: Perform the click, type, or scroll action on the real interface
+        Exact: Use Playwright to interact with web elements at specific coordinates
+        """
+        try:
+            if action_plan.action_type == 'click':
+                return await self._execute_click(action_plan)
+            elif action_plan.action_type == 'type':
+                return await self._execute_type(action_plan)
+            elif action_plan.action_type == 'scroll':
+                return await self._execute_scroll(action_plan)
+            elif action_plan.action_type == 'navigate':
+                return await self._execute_navigate(action_plan)
+            
+            return False
+            
+        except Exception as e:
+            logger.error(f"Action execution failed: {e}")
+            return False
+    
+    async def _execute_click(self, action_plan: ActionPlan) -> bool:
+        """Execute click action"""
+        if not action_plan.coordinates:
+            return False
+        
+        x, y = action_plan.coordinates
+        logger.info(f"Clicking at ({x}, {y})")
+        
+        try:
+            await self.page.mouse.click(x, y)
+            return True
+        except Exception as e:
+            # Fallback: try JavaScript click
+            try:
+                await self.page.evaluate(f"""
+                    const element = document.elementFromPoint({x}, {y});
+                    if (element) element.click();
+                """)
+                return True
+            except:
+                logger.error(f"Click failed at ({x}, {y}): {e}")
+                return False
+    
+    async def _execute_type(self, action_plan: ActionPlan) -> bool:
+        """Execute type action"""
+        if not action_plan.coordinates or not action_plan.input_text:
+            return False
+        
+        x, y = action_plan.coordinates
+        text = action_plan.input_text
+        
+        logger.info(f"Typing '{text}' at ({x}, {y})")
+        
+        try:
+            # Click to focus
+            await self.page.mouse.click(x, y)
+            await asyncio.sleep(0.2)
+            
+            # Clear existing content
+            await self.page.keyboard.press("Control+a")
+            await asyncio.sleep(0.1)
+            
+            # Type new content
+            await self.page.keyboard.type(text, delay=50)
+            return True
+            
+        except Exception as e:
+            logger.error(f"Type failed: {e}")
+            return False
+    
+    async def _execute_scroll(self, action_plan: ActionPlan) -> bool:
+        """Execute scroll action"""
+        try:
+            await self.page.mouse.wheel(0, 300)  # Scroll down
+            return True
+        except Exception as e:
+            logger.error(f"Scroll failed: {e}")
+            return False
+    
+    async def _execute_navigate(self, action_plan: ActionPlan) -> bool:
+        """Execute navigation action"""
+        if not action_plan.input_text:
+            return False
+        
+        url = action_plan.input_text
+        if not url.startswith('http'):
+            url = 'https://' + url
+        
+        try:
+            await self.page.goto(url)
+            return True
+        except Exception as e:
+            logger.error(f"Navigation failed: {e}")
+            return False
+
+class VisionLanguageWebAgent:
+    """Complete Vision-Language Web Automation Agent"""
+    
+    def __init__(self):
+        logger.info("Initializing Vision-Language Web Agent...")
+        
+        # Initialize all modules
+        self.perception_module = VisionLanguagePerceptionModule()
+        self.ocr_module = AdvancedOCRModule()
+        self.embedding_module = ElementEmbeddingModule()
+        self.instruction_encoder = InstructionEncoder()
+        self.semantic_matcher = SemanticMatcher()
+        
+        # Browser components
+        self.playwright = None
+        self.browser = None
+        self.page = None
+        self.action_executor = None
+        
+        logger.info("Vision-Language Web Agent initialized")
+    
+    async def initialize_browser(self):
+        """Initialize browser"""
+        self.playwright = await async_playwright().start()
+        self.browser = await self.playwright.chromium.launch(
+            headless=False,
+            args=['--no-sandbox', '--disable-web-security']
+        )
+        
+        context = await self.browser.new_context(
+            viewport={'width': 1366, 'height': 768}
+        )
+        self.page = await context.new_page()
+        self.action_executor = ActionExecutor(self.page)
+        
+        logger.info("Browser initialized")
+    
+    async def execute_instruction(self, instruction: str) -> bool:
+        """
+        Execute natural language instruction using the full pipeline
+        """
+        logger.info(f"Executing: '{instruction}'")
+        
+        try:
+            # Step 1: Take screenshot
+            screenshot = await self._take_screenshot()
+            if not screenshot:
+                return False
+            
+            # Step 2: Detect UI elements
+            elements = self.perception_module.detect_ui_elements(screenshot)
+            logger.info(f"Detected {len(elements)} UI elements")
+            
+            # Step 3: Extract text from elements
+            elements = self.ocr_module.extract_text_from_elements(screenshot, elements)
+            
+            # Step 4: Create element embeddings
+            elements = self.embedding_module.create_element_embeddings(screenshot, elements)
+            
+            # Step 5: Encode instruction
+            instruction_embedding = self.instruction_encoder.encode_instruction(instruction)
+            
+            # Step 6: Match instruction to element
+            action_plan = self.semantic_matcher.match_instruction_to_element(
+                instruction, instruction_embedding, elements
+            )
+            
+            logger.info(f"Action plan: {action_plan.action_type} on element "
+                       f"{action_plan.target_element.element_type if action_plan.target_element else 'None'} "
+                       f"(confidence: {action_plan.confidence:.2f})")
+            
+            if action_plan.confidence < 0.3:
+                logger.warning("Low confidence match, skipping execution")
+                return False
+            
+            # Step 8: Execute action
+            success = await self.action_executor.execute_action(action_plan)
+            
+            if success:
+                logger.info("Action executed successfully")
+                await asyncio.sleep(1)  # Wait for page updates
+            
+            return success
+            
+        except Exception as e:
+            logger.error(f"Instruction execution failed: {e}")
+            return False
+    
+    async def _take_screenshot(self) -> Optional[Image.Image]:
+        """Take screenshot and return as PIL Image"""
+        try:
+            screenshot_bytes = await self.page.screenshot()
+            return Image.open(io.BytesIO(screenshot_bytes))
+        except Exception as e:
+            logger.error(f"Screenshot failed: {e}")
+            return None
+    
+    async def run_demo(self):
+        """Run demonstration"""
+        print("Vision-Language Web Automation Agent Demo")
+        print("=" * 50)
+        
+        # Demo scenarios
+        demo_url = "data:text/html," + """
+        <html>
+        <head>
+            <title>Demo Page</title>
+            <style>
+                body { font-family: Arial; padding: 20px; }
+                .form { max-width: 400px; margin: 20px auto; padding: 20px; border: 1px solid #ccc; }
+                input { width: 100%; padding: 10px; margin: 5px 0; }
+                button { background: #007bff; color: white; padding: 10px 20px; border: none; cursor: pointer; }
+            </style>
+        </head>
+        <body>
+            <div class="form">
+                <h2>Login Form</h2>
+                <input type="email" placeholder="Email" id="email">
+                <input type="password" placeholder="Password" id="password">
+                <button onclick="alert('Login clicked!')">Login</button>
+            </div>
+        </body>
+        </html>
+        """
+        
+        await self.page.goto(demo_url)
+        await asyncio.sleep(2)
+        
+        # Test instructions
+        instructions = [
+            "Fill the email field with test@example.com",
+            "Type secret123 in the password field",
+            "Click the login button"
+        ]
+        
+        for instruction in instructions:
+            print(f"\nExecuting: {instruction}")
+            success = await self.execute_instruction(instruction)
+            print(f"Result: {'Success' if success else 'Failed'}")
+            await asyncio.sleep(2)
+    
+    async def cleanup(self):
+        """Cleanup resources"""
+        if self.browser:
+            await self.browser.close()
+        if self.playwright:
+            await self.playwright.stop()
+
+# Main execution
+async def main():
+    agent = VisionLanguageWebAgent()
+    
+    try:
+        await agent.initialize_browser()
+        await agent.run_demo()
+    except KeyboardInterrupt:
+        print("\nDemo interrupted by user")
+    except Exception as e:
+        print(f"Demo failed: {e}")
+    finally:
+        await agent.cleanup()
+
+if __name__ == "__main__":
+    asyncio.run(main())
