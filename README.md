@@ -23,18 +23,6 @@ This project was developed during **International Innovation Challenge 2.0** at 
 
 ## 🏗️ System Architecture
 
-
-+---------------------+       +----------------+       +------------------+
-| Screen Capture/Feed | --->  | Vision Module  | --->  | Decision Planner |
-+---------------------+       +----------------+       +------------------+
-                                                               |
-                                                               v
-                                                       +---------------+
-                                                       | Action Engine |
-                                                       +---------------+
-                                                               |
-                                                               v
-                                                     Executes on Desktop
 <img width="1012" height="559" alt="image" src="https://github.com/user-attachments/assets/7f245d55-e8ee-438f-95a8-86ad5ae20bf7" />
 
 ## 👥 Team
